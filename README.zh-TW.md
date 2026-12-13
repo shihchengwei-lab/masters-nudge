@@ -48,6 +48,7 @@ Provider 用五條品味準則尋找這種方向，沒有固定優先序：
 
 - Actor 負責判斷提醒、實作與驗證完整交付。
 - 每輪最多三則建議或兩次沉默，先到任一上限就停止本輪後續 Provider 呼叫。可辨識的純測試修改直接略過，不呼叫 Provider、不耗額度。
+- 依修改檔案選擇 Git 專案。跨多個專案、被忽略或不在 Git 內的修改會整批略過。讀取材料失敗只作廢當次結果，後續修改仍可在每輪最多四次呼叫內受審。
 - Provider 只支援 OpenAI／Codex。只觀察明確的 `apply_patch` 修改，無法觀察沒有提供修改內容的命令列寫檔。
 - 已驗證的 Windows 平台上，中斷會停止 Provider 並保留中斷故障紀錄，詳見[驗證紀錄](docs/qualification/README.zh-TW.md)。Codex 仍可能缺少對應的 `PostToolUse` 完成事件；詳見[重現與追蹤](https://github.com/openai/codex/issues/46765)。
 
@@ -60,7 +61,7 @@ Provider 用五條品味準則尋找這種方向，沒有固定優先序：
 3. 開啟新對話，請 Codex：**「檢查 Masters’ Nudge 是否已就緒，顯示 Provider 模型與思考深度。」**
 4. 在自己的 Git 專案交付一項正常的程式修改。修改後，請 Codex：**「顯示 Masters’ Nudge 最近的提醒紀錄。」** 可核對收到的建議與 Actor 後續改動。
 
-Provider 預設模型為 `auto`、思考深度為 `medium`，兩項都可請 Codex 調整。修改設定或更新外掛後，重新開啟 Codex；若提示 Hook 已更新，檢查新命令後重新信任。
+Provider 預設模型為 `auto`、思考深度為 `medium`，兩項都可請 Codex 調整。選擇 `codex-config` 時，每次審查前都會讀取 Codex 全域 `model`。Python 3.10 使用此模式需要 `tomli`。修改設定或更新外掛後，重新開啟 Codex；若提示 Hook 已更新，檢查新命令後重新信任。
 
 手動指令、設定與診斷方式見[詳細說明](docs/DEVELOPMENT.zh-TW.md#手動設定與診斷)。
 

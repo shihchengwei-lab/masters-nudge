@@ -15,6 +15,23 @@ class JournalTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.session = SessionRef("s", "host-turn", str(self.root))
 
+    def test_existing_v1_rows_survive_additive_upgrade(self):
+        from masters_nudge.storage import SCHEMA
+        from contextlib import closing
+        with closing(sqlite3.connect(self.root / "feedback.sqlite3")) as db, db:
+            for sql in SCHEMA:
+                db.execute(sql)
+            db.execute("PRAGMA user_version=1")
+            db.execute("INSERT INTO recent_reviews VALUES(1,0,'a','r',1,2,'fault','workspace',0,'model')")
+            db.execute("INSERT INTO work_rounds VALUES('s','host-turn','r','g','q','{}',9999999999,NULL,0,0)")
+        old = recent_nudges(self.root)
+        journal = Journal(self.root)
+        self.assertEqual(journal.recent(), old)
+        attempt, task = journal.begin(self.session)
+        self.assertEqual(task["read_failures"], 0)
+        journal.finish(self.session, attempt, task, "insufficient", reason="insufficient")
+        self.assertEqual(Journal(self.root).recent()[-1], old[0])
+
     def test_summary_failure_does_not_undo_the_result_or_its_quota(self):
         journal = Journal(self.root)
         journal.start_round(self.session, "task")
@@ -47,48 +64,68 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM work_rounds").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM work_reviews").fetchone()[0], 0)
 
-    def test_round_pressure_preserves_live_state_and_expired_turn_is_rejected(self):
+    def test_prompt_burst_preserves_first_task_and_expiry(self):
         journal = Journal(self.root)
-        other = SessionRef("other", "new", str(self.root))
-        with mock.patch("masters_nudge.storage.ROUND_LIMIT", 1), \
-             mock.patch("masters_nudge.storage.ROUND_IDLE_SEC", 10):
-            with mock.patch("masters_nudge.storage.time.time", return_value=100):
-                journal.start_round(self.session, "task")
-                attempt, task = journal.begin(self.session)
-                with self.assertRaisesRegex(ToolFault, "已滿"):
-                    journal.start_round(other, "other")
-                self.assertTrue(journal.finish(self.session, attempt, task, "silence"))
-            with mock.patch("masters_nudge.storage.time.time", return_value=111):
-                journal.start_round(other, "other")
-                with self.assertRaisesRegex(ToolFault, "找不到"):
-                    journal.begin(self.session)
-                self.assertIsNotNone(journal.begin(other))
+        with mock.patch("masters_nudge.storage.capture_file_baseline", return_value={"original": True}), \
+                mock.patch("masters_nudge.storage.time.time", return_value=100):
+            journal.start_round(self.session, "first")
+            for i in range(256):
+                journal.start_round(SessionRef(str(i), "t", str(self.root)), "chat")
+            attempt, task = journal.begin(self.session)
+            self.assertEqual((task["goal"], task["file_baseline"]), ("first", '{"original":true}'))
+            journal.finish(self.session, attempt, task, "silence")
+        with mock.patch("masters_nudge.storage.time.time", return_value=100 + 86401):
+            with self.assertRaisesRegex(ToolFault, "找不到"):
+                journal.begin(self.session)
 
-    def test_new_session_reclaims_oldest_closed_round_only_at_capacity(self):
+    def test_review_limit_and_session_end_during_delivery(self):
+        from masters_nudge.storage import capacity
+        from masters_nudge.codex_adapter import CodexAdapter
+        from types import SimpleNamespace
         journal = Journal(self.root)
-        closed = [SessionRef(f"closed-{i}", "t", str(self.root)) for i in range(2)]
-        newcomer = SessionRef("newcomer", "t", str(self.root))
-        with mock.patch("masters_nudge.storage.ROUND_LIMIT", 4):
-            for i, session in enumerate(closed):
-                with mock.patch("masters_nudge.storage.time.time", return_value=100 + i):
-                    journal.start_round(session, "task")
-                    journal.interrupt(session)
-            with mock.patch("masters_nudge.storage.time.time", return_value=102):
-                journal.start_round(self.session, "task")
-                attempt, task = journal.begin(self.session)
-                idle = SessionRef("open-without-review", "t", str(self.root))
-                journal.start_round(idle, "task")
-                with journal.connect() as db:
-                    self.assertEqual(db.execute("SELECT count(*) FROM work_rounds WHERE fault IS NOT NULL").fetchone()[0], 2)
-                journal.start_round(newcomer, "task")
-                with journal.connect() as db:
-                    self.assertEqual({row["session"] for row in db.execute("SELECT session FROM work_rounds")},
-                                     {closed[1].session_id, self.session.session_id, idle.session_id, newcomer.session_id})
-                self.assertTrue(journal.finish(self.session, attempt, task, "silence"))
-                fresh_attempt, fresh_task = journal.begin(newcomer)
-                self.assertTrue(journal.finish(newcomer, fresh_attempt, fresh_task, "silence"))
-                with self.assertRaisesRegex(ToolFault, "找不到"):
-                    journal.begin(closed[0])
+        adapter = CodexAdapter(SimpleNamespace(journal=journal))
+        with mock.patch("masters_nudge.storage.capture_file_baseline", return_value={}):
+            sessions = [SessionRef(str(i), "t", str(self.root)) for i in range(65)]
+            for session in sessions:
+                journal.start_round(session, "task")
+            jobs = [journal.begin(session) for session in sessions[:64]]
+        with self.assertRaisesRegex(ToolFault, "已滿"):
+            journal.begin(sessions[64])
+        self.assertEqual(capacity(self.root)["recent_rejections"], {"review_capacity": 1})
+        for session in sessions[:64]:
+            adapter.process({"hook_event_name": "SessionEnd", "session_id": session.session_id})
+        a, task = jobs[0]
+        self.assertTrue(journal.finish(sessions[0], a, task, "feedback", feedback={"why": "ok"}))
+        self.assertEqual(capacity(self.root)["reclaimable"], 0)
+        self.assertTrue(journal.authorize_delivery(a))
+        self.assertEqual(capacity(self.root)["unfinished"], 64)
+        journal.delivered(a)
+        self.assertEqual(capacity(self.root)["reclaimable"], 1)
+        self.assertIsNotNone(journal.begin(sessions[64]))
+        resumed = SessionRef("0", "again", str(self.root))
+        journal.start_round(resumed, "next")
+        with journal.connect() as db:
+            row = journal._current(db, resumed)
+            self.assertEqual((row["goal"], row["ended"]), ("task", 0))
+
+    def test_storage_pressure_reclaims_closed_only_and_refusal_is_atomic(self):
+        from masters_nudge.storage import capacity
+        journal = Journal(self.root)
+        journal.start_round(self.session, "first")
+        a, task = journal.begin(self.session)
+        journal.end_session("s")
+        other = SessionRef("other", "t", str(self.root))
+        with mock.patch("masters_nudge.storage.RESERVE_BYTES", JOURNAL_MAX_BYTES):
+            for target in (other, self.session):
+                with self.assertRaisesRegex(ToolFault, "儲存"):
+                    journal.start_round(target, "new")
+        self.assertEqual(capacity(self.root)["recent_rejections"], {"storage_capacity": 2})
+        self.assertFalse(journal.cancelled(a))
+        self.assertTrue(journal.finish(self.session, a, task, "silence"))
+        with mock.patch("masters_nudge.storage._used_bytes", side_effect=[JOURNAL_MAX_BYTES, 1]):
+            journal.start_round(other, "new")
+        self.assertEqual(capacity(self.root)["sessions"], 1)
+        self.assertIsNotNone(journal.begin(other))
 
     def test_full_legacy_database_cutover_rolls_back_then_can_review(self):
         path = self.root / "feedback.sqlite3"

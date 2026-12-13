@@ -12,13 +12,14 @@ python masters_nudge_cli.py provider get --host codex
 python masters_nudge_cli.py provider list
 python masters_nudge_cli.py provider set openai --model <user-chosen-model>
 python masters_nudge_cli.py provider set openai --model auto
+python masters_nudge_cli.py provider set openai --model codex-config
 python masters_nudge_cli.py provider set openai --reasoning-effort <user-chosen-effort>
 python masters_nudge_cli.py provider set openai --model <user-chosen-model> --reasoning-effort <user-chosen-effort>
 python masters_nudge_cli.py provider reset
 ```
 
 Explain the current selection in plain language. The first version supports only OpenAI via Codex; Claude and Ollama
-are suspended, without fallback. OpenAI receives task/change/tool-result materials and the repository passages that
+are suspended, without fallback. Choose `codex-config` to follow the global Codex model before every review. Missing file or model uses the CLI default. Invalid settings stop the review. Python 3.10 requires `tomli` for this mode. OpenAI receives task/change/tool-result materials and the repository passages that
 the Provider chooses to read.
 
 The default model is `auto`: Codex chooses its current recommended model, so a new model generation does not require

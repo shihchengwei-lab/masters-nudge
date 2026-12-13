@@ -78,14 +78,14 @@ class ToolCompleted:
         return None
 
 
-def patch_operations(patch: str | None, cwd: str) -> tuple[tuple[str, str, bool], ...] | None:
-    """Recognize complete apply_patch file operations; unknown syntax stays Provider-eligible."""
+def patch_operations(patch: str | None, cwd: str, *, allow_external=False) -> tuple[tuple[str, str, bool], ...] | None:
+    """Parse a complete patch without guessing paths for unknown syntax."""
     if not isinstance(patch, str):
         return None
     lines = patch.splitlines()
     if len(lines) < 3 or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
         return None
-    root = Path(cwd).resolve()
+    root = Path(cwd).absolute() if allow_external else Path(cwd).resolve()
     operations = []
     for line in lines[1:-1]:
         if line == "*** End of File":
@@ -97,11 +97,12 @@ def patch_operations(patch: str | None, cwd: str) -> tuple[tuple[str, str, bool]
             return None
         if operation == "Move to" and (not operations or operations[-1][0] != "Update File"):
             return None
-        path = (root / name).resolve()
-        if not path.is_relative_to(root):
+        path = root / name
+        if not allow_external:
+            path = path.resolve()
+        if not path.is_relative_to(root) and not allow_external:
             return None
-        relative = path.relative_to(root)
-        normalized = os.path.normcase(str(relative))
+        relative = path.relative_to(root) if path.is_relative_to(root) else path
         filename = relative.name.lower()
         test_directory = any(part.lower() in ("test", "tests", "__tests__")
                              for part in relative.parts[:-1])
@@ -110,7 +111,7 @@ def patch_operations(patch: str | None, cwd: str) -> tuple[tuple[str, str, bool]
                    or ".test." in filename or ".spec." in filename
                    or (test_directory and relative.suffix.lower() in
                        (".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".go", ".java", ".cs", ".rb", ".php", ".snap")))
-        operations.append((operation, normalized, is_test))
+        operations.append((operation, str(relative), is_test))
     return tuple(operations) if operations else None
 
 
@@ -167,12 +168,15 @@ class ProviderRun:
     trace: tuple[dict, ...] = ()
 
 
-def find_git_root(cwd: str) -> str:
+def find_git_root(cwd: str, *, optional=False) -> str | None:
     try:
         result = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                                env={**os.environ, "LC_ALL": "C"},
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=5)
     except (OSError, subprocess.SubprocessError) as exc:
         raise ToolFault("workspace", str(exc)) from exc
-    if result.returncode:
-        raise ToolFault("workspace", "工作區必須使用 Git")
+    if result.returncode or not result.stdout.strip():
+        if optional and "not a git repository" in result.stderr:
+            return None
+        raise ToolFault("workspace", "無法確認 Git 工作區")
     return str(Path(result.stdout.strip()).resolve())

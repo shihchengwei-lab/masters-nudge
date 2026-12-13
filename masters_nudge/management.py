@@ -7,10 +7,11 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from .contracts import ToolFault
 from .plugin_inventory import runtime_files
 from .runtime import RuntimePaths, RuntimeSettings
 from .settings import PROVIDERS, config_path, reset_provider, save_provider
-from .storage import recent_nudges as read_recent
+from .storage import capacity, recent_nudges as read_recent
 from .providers import resolve_codex_bin, _provider_process_kwargs
 
 
@@ -18,12 +19,21 @@ def list_providers() -> dict:
     return {"providers": list(PROVIDERS.values())}
 
 
+def _selection(settings):
+    error = settings.configuration_error
+    try:
+        model = settings.resolve_model() or "auto"
+    except ToolFault as exc:
+        model = None
+        error = error or str(exc)
+    mode = "codex_config" if settings.codex_config else ("pinned" if settings.model else "codex_default")
+    return {"provider": settings.provider, "model": model, "model_mode": mode,
+            "reasoning_effort": settings.reasoning_effort, "error": error}
+
+
 def get_provider(*, host="codex", environ=None) -> dict:
     settings = RuntimeSettings.from_env(environ=environ, host=host or "codex")
-    return {"provider": settings.provider, "model": settings.model or "auto",
-            "model_mode": "pinned" if settings.model else "codex_default",
-            "reasoning_effort": settings.reasoning_effort,
-            "source": settings.configuration_source, "error": settings.configuration_error,
+    return {**_selection(settings), "source": settings.configuration_source,
             "path": str(config_path(settings.paths.settings_dir))}
 
 
@@ -115,7 +125,8 @@ def doctor(root: Path, host="codex", *, environ=None, **_unused) -> dict:
     mcp_enabled = None
     mcp_ready = None
     transport = None
-    error = settings.configuration_error
+    selection = _selection(settings)
+    error = selection["error"]
     if binary:
         try:
             auth = _run_cli([binary, "login", "status"], env)
@@ -146,10 +157,9 @@ def doctor(root: Path, host="codex", *, environ=None, **_unused) -> dict:
                 mcp_ready = _probe_mcp(transport, env)
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
             error = error or str(exc)
-    return {"core_ready": bool(not error and not missing and binary and authenticated and installed and mcp_ready),
-            "provider": settings.provider, "model": settings.model or "auto",
-            "model_mode": "pinned" if settings.model else "codex_default",
-            "reasoning_effort": settings.reasoning_effort,
+    return {"capacity": capacity(settings.paths.data_dir),
+            "core_ready": bool(not error and not missing and binary and authenticated and installed and mcp_ready),
+            **selection,
             "codex_cli": binary or "", "provider_authenticated": authenticated,
             "plugin_enabled": installed, "mcp_enabled": mcp_enabled,
             "mcp_ready": mcp_ready, "mcp_transport": transport,

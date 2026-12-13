@@ -231,6 +231,38 @@ class RepositoryTests(unittest.TestCase):
         (self.repo / "secret.txt").write_text("hidden", encoding="utf-8")
         self.tools = RepositoryTools(self.repo, 1000, self.root / "reads.jsonl")
 
+    def test_search_continues_past_deleted_index_entry(self):
+        from masters_nudge.providers import check_reads
+        from masters_nudge.read_only_repo_mcp import read_audit
+        gone = self.repo / "aaa.py"
+        gone.write_text("old")
+        subprocess.run(["git", "-C", str(self.repo), "add", "aaa.py"], check=True)
+        gone.unlink()
+        result = self.tools.call("search_repo", {"query": "retry_state"})
+        body = json.loads(result["content"][0]["text"])
+        self.assertFalse(result["isError"])
+        self.assertTrue(body["incomplete"])
+        self.assertEqual(body["segments"][0]["path"], "job.py")
+        check_reads(read_audit(self.tools.audit))
+
+    def test_recovery_requires_corresponding_material_and_preserves_boundaries(self):
+        from masters_nudge.contracts import ToolFault
+        from masters_nudge.providers import check_reads
+        from masters_nudge.read_only_repo_mcp import read_audit
+        def read(**args):
+            self.tools.call("read_file", args)
+            return read_audit(self.tools.audit)
+        read(path="typo.py")
+        with self.assertRaisesRegex(ToolFault, "insufficient"):
+            check_reads(read(path="job.py"))
+        check_reads(read(path="job.py", retry_of="typo.py"))
+        with self.assertRaisesRegex(ToolFault, "insufficient"):
+            check_reads(read(path="job.py", start_line=4, end_line=1))
+        check_reads(read(path="job.py", start_line=1))
+        read(path="../other")
+        with self.assertRaisesRegex(ToolFault, "mcp_read"):
+            check_reads(read(path="job.py"))
+
     def test_read_returns_exact_file_line_and_original_text(self):
         result = self.tools.call("read_file", {"path": "job.py", "start_line": 2, "end_line": 2})
         payload = json.loads(result["content"][0]["text"])

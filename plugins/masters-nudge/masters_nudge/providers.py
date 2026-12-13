@@ -177,6 +177,31 @@ def _failure_message(stdout: str, stderr: str) -> str:
     return (last_error or stderr.strip() or "未提供錯誤訊息")[:500]
 
 
+def check_reads(trace):
+    """Only a subsequent successful read can resolve a correctable request."""
+    pending = set()
+    for entry in trace:
+        name = entry.get("name")
+        args = entry.get("arguments")
+        if not isinstance(args, dict):
+            args = {}
+        path = args.get("path", "")
+        if not isinstance(path, str):
+            path = ""
+        if entry.get("fault"):
+            code = entry.get("code")
+            if name not in ("read_file", "search_repo") or code not in ("missing", "mcp_input"):
+                raise ToolFault("mcp_read", "Provider 的唯讀材料取得失敗", evidence={"trace": trace})
+            pending.add((name, path, code))
+        elif pending and entry.get("text") and json.loads(entry["text"]).get("segments"):
+            pending.discard((name, path, "mcp_input"))
+            pending.discard((name, path, "missing"))
+            if name == "read_file" and isinstance(args.get("retry_of"), str):
+                pending.discard((name, args["retry_of"], "missing"))
+    if pending:
+        raise ToolFault("insufficient", "材料讀取未恢復", evidence={"trace": trace})
+
+
 def _call_codex_in_directory(
     system_prompt: str, nudge_input: str, model: str, *, schema_path: Path,
     timeout_sec: int, workspace_root: str, remaining_chars: int,
@@ -233,9 +258,7 @@ def _call_codex_in_directory(
     if not any(entry["name"] == "initialize" for entry in trace):
         raise ToolFault("mcp_startup", "Provider 的唯讀工具未成功初始化",
                         evidence={"stdout": result.stdout, "stderr": result.stderr})
-    if any(entry.get("fault") for entry in trace):
-        raise ToolFault("mcp_read", "Provider 的唯讀材料取得失敗",
-                        evidence={"trace": trace, "stdout": result.stdout, "stderr": result.stderr})
+    check_reads(trace)
     if sum(len(entry["text"]) for entry in trace) > remaining_chars:
         raise ToolFault("mcp_budget", "讀取材料超過共同上限")
     materials = []

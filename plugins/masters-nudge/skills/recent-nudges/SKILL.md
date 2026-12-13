@@ -11,5 +11,5 @@ Find the plugin root above this file containing masters_nudge_cli.py. Use Python
 python masters_nudge_cli.py recent-nudges --limit 10
 ```
 
-Explain each recorded attempt's time, outcome, reason and delivery status in plain language. Feedback is a completed finding; silence is a completed no-feedback judgment; fault is an error. The recent view is limited to 128 summaries and stores no feedback text or source material.
+Explain each recorded attempt's time, outcome, reason and delivery status in plain language. A rejected admission means storage_capacity or review_capacity prevented a new task or review before any Provider call. Feedback is a completed finding; silence is a completed no-feedback judgment; fault is an error. `skipped` means no Provider call. `insufficient` means a correctable read did not recover. Neither counts as silence. When present, diagnostics describe routing, preparation and Provider milliseconds, and read recovery. The recent view is limited to 128 summaries and stores no feedback text or source material.
 Only delivered=1 confirms that the hook wrote its response to Codex. For a feedback outcome with a null delivery status, report that writing the response was not confirmed. A receipt does not establish Actor adoption. A missing summary cannot establish whether an attempt occurred.

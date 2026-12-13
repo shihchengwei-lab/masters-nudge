@@ -14,6 +14,7 @@
         "PYTHONIOENCODING": "utf-8"
       },
       "env_vars": [
+        "CODEX_HOME",
         "HOME",
         "LOCALAPPDATA",
         "MASTERS_NUDGE_ACTIVE",

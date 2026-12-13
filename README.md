@@ -48,6 +48,7 @@ Suggestions name checkable alternative relations so the Actor can judge and impl
 
 - The Actor evaluates feedback, implements changes and verifies complete delivery.
 - Provider calls stop for the turn after three suggestions or two silences, whichever comes first. Recognized test-only edits are skipped without a Provider call or allowance use.
+- The patch selects one Git project. Mixed projects, ignored paths and non-Git changes are skipped. A failed material read discards that review. Later edits can still be reviewed within the four-call turn limit.
 - The Provider supports OpenAI/Codex only. Edits must arrive as explicit `apply_patch` content; opaque shell writes are unsupported.
 - On the qualified Windows platform, interruption stops the Provider and preserves an interrupted fault; see [qualification](docs/qualification/README.zh-TW.md). Codex can still omit the matching `PostToolUse` completion event. See the [reproduction and tracking](https://github.com/openai/codex/issues/46765).
 
@@ -60,7 +61,7 @@ Supported platform: **Windows 11 x64**. Requires Python 3.10+ available as `pyth
 3. Start a new chat and ask: **“Check whether Masters’ Nudge is ready and show its Provider model and reasoning effort.”**
 4. In your Git project, request a normal code change. After the edit, ask: **“Show recent Masters’ Nudge attempts.”** You can inspect the suggestion and the Actor’s subsequent changes.
 
-The Provider defaults to model `auto` and reasoning effort `medium`. Ask Codex to change either setting. Restart Codex after configuration changes or plugin updates, and review any updated hook commands when prompted.
+The Provider defaults to model `auto` and reasoning effort `medium`. Choose `codex-config` to read the global Codex `model` before each review. Python 3.10 needs `tomli` for this mode. Ask Codex to change either setting. Restart Codex after configuration changes or plugin updates, and review any updated hook commands when prompted.
 
 See the [detailed guide](docs/DEVELOPMENT.zh-TW.md#手動設定與診斷) for manual commands, configuration and diagnostics.
 

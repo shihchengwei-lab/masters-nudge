@@ -87,6 +87,30 @@ class PipelineTests(unittest.TestCase):
         for field in ("task_contract", "before_structure", "batch_change", "current_structure", "tool_result"):
             self.assertIn(field, packet)
 
+    def test_codex_config_is_resolved_for_each_review_and_audited(self):
+        from masters_nudge.management import configure_provider, get_provider
+        env = {"CODEX_HOME": str(self.root), "MASTERS_NUDGE_DATA_DIR": str(self.root / "isolated")}
+        configure_provider("openai", model="codex-config", reasoning_effort="xhigh", environ=env)
+        settings = RuntimeSettings.from_env(ROOT, environ=env)
+        self.adapter = CodexAdapter(NudgeCore(settings, dispatch=self.dispatch))
+        config = self.root / "config.toml"
+        self.assertEqual(get_provider(environ=env)["model"], "auto")
+        for name in ("first", "second"):
+            config.write_text(f'model = "{name}"\n[profile]\nmodel = "other"', encoding="utf-8-sig")
+            self.prompt(turn=name)
+            self.batch(turn=name)
+            self.assertEqual(self.calls[-1]["model"], name)
+            self.assertEqual(self.calls[-1]["reasoning_effort"], "xhigh")
+            self.assertEqual(self.adapter.core.journal.recent()[0]["model"], name)
+        config.write_text('title = "no model"', encoding="utf-8")
+        self.assertEqual(settings.resolve_model(), "")
+        for text in ('model = [', 'model = "-bad"', 'model = 4', 'model = "bad id"'):
+            config.write_text(text, encoding="utf-8")
+            self.assertTrue(get_provider(environ=env)["error"])
+            self.prompt()
+            self.assertIn("configuration", self.batch()["systemMessage"])
+        self.assertEqual(len(self.calls), 2)
+
     def test_configured_effort_reaches_the_provider(self):
         from dataclasses import replace
         settings = replace(self.settings, reasoning_effort="xhigh")
@@ -143,12 +167,87 @@ class PipelineTests(unittest.TestCase):
         self.assertTrue(second_entered.is_set())
         self.assertEqual(len(self.calls), 2)
 
-    def test_non_git_workspace_reports_fault(self):
+    def test_review_uses_patch_root_even_from_non_git_and_isolates_history(self):
+        other = self.root / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        (other / "job.py").write_text("other-source", encoding="utf-8")
+        (self.repo / "job.py").write_text("wrong-source", encoding="utf-8")
+        self.prompt()
+        self.feedback()
+        first = self.batch()
+        self.assertTrue(self.adapter.core.journal.authorize_delivery(first["_masters_nudge"]))
+        self.adapter.core.journal.delivered(first["_masters_nudge"])
+        patch = f"*** Begin Patch\n*** Update File: {other / 'job.py'}\n@@\n+edited\n*** End Patch"
+        for base in (self.repo, self.root):
+            self.repo = base
+            self.batch(patch, call="other")
+            call = self.calls[-1]
+            self.assertEqual(Path(call["workspace_root"]), other.resolve())
+            packet = json.loads(call["nudge_input"])
+            self.assertIn("other-source", str(packet["current_structure"]))
+            self.assertNotIn("wrong-source", str(packet))
+            self.assertEqual(packet["previous_nudges"], [])
+            self.assertIsNone(json.loads(packet["file_origin"][0]["lines"][0])["existed_at_baseline"])
+        self.assertEqual(len(self.calls), 3)
+
+    def test_empty_desktop_response_and_explicit_failure_are_distinct(self):
+        self.prompt()
+        self.batch(output={"exit_code": 1})
+        self.assertEqual(self.calls, [])
+        self.batch(output={})
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unavailable_patch_directory_is_skipped_before_dispatch(self):
+        self.prompt()
+        with mock.patch.object(Path, "is_dir", side_effect=PermissionError("unavailable")):
+            self.assertIsNone(self.batch())
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.adapter.core.journal.recent()[0]["reason"], "restricted")
+        self.batch(call="next")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_mixed_and_ignored_do_not_spend_budget(self):
+        other = self.root / "other"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        (self.repo / ".gitignore").write_text(".local-state/\n")
+        self.prompt()
+        for reason, op in [
+            ("mixed", f"*** Update File: job.py\n*** Move to: {other / 'job.py'}"),
+            ("ignored", "*** Add File: .local-state/job.py"),
+            ("non_git", f"*** Add File: {self.root / 'outside.txt'}"),
+        ]:
+            self.assertIsNone(self.batch(f"*** Begin Patch\n{op}\n+private\n*** End Patch"))
+            row = self.adapter.core.journal.recent()[0]
+            self.assertEqual((row["outcome"], row["reason"]), ("skipped", reason))
+            self.assertNotIn("private", str(row))
+        self.assertEqual(self.calls, [])
+        self.batch()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unresolved_reads_are_bounded_separately_from_silence(self):
+        from masters_nudge.contracts import ToolFault
+        self.prompt()
+        self.reply = ToolFault("insufficient", "private", evidence={"trace": [
+            {"name": "read_file", "code": "missing", "fault": "private"}]})
+        for i in range(3):
+            self.assertIn("insufficient", self.batch(call=str(i))["systemMessage"])
+        row = self.adapter.core.journal.recent()[0]
+        self.assertEqual(row["outcome"], "insufficient")
+        self.assertEqual(row["diagnostics"]["code"], "missing")
+        self.assertNotIn("private", str(row))
+        self.feedback()
+        self.assertIn("hookSpecificOutput", self.batch(call="recovered"))
+        self.assertIsNone(self.batch(call="over-limit"))
+        self.assertEqual(len(self.calls), 4)
+
+    def test_non_git_workspace_skips_without_closing_round(self):
         self.prompt()
         import shutil
         shutil.rmtree(self.repo / ".git")
         result = self.batch()
-        self.assertIn("本輪反饋未執行", result["systemMessage"])
+        self.assertIsNone(result)
+        row = self.adapter.core.journal.recent()[0]
+        self.assertEqual((row["outcome"], row["reason"]), ("skipped", "non_git"))
         self.assertEqual(self.calls, [])
 
     def test_strict_fault_stops_caller_and_journals_invalid_attempt(self):
@@ -307,12 +406,13 @@ class PipelineTests(unittest.TestCase):
                 self.batch(change, turn=turn, call=f"move-{i}")
         self.assertEqual(len(self.calls), 3)
 
-    def test_uncertain_patch_and_non_test_file_keep_provider_review(self):
+    def test_uncertain_patch_skips_and_non_test_file_keeps_provider_review(self):
         self.prompt()
         self.batch("*** Begin Patch\n*** Add File: tests/README.md\n+notes\n*** End Patch", call="readme")
         self.batch("*** Begin Patch\n*** Add File: tests/new.spec.ts\n+test\n"
                    "*** Move to: tests/moved.spec.ts\n*** End Patch", call="invalid-move")
-        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.adapter.core.journal.recent()[0]["reason"], "unknown_patch")
 
     def test_native_exit_code_zero_add_skips_provider(self):
         self.prompt()
@@ -404,7 +504,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.adapter.core.journal.unresolved(), [])
 
-    def test_repo_read_fault_rejects_provider_output_and_next_round_recovers(self):
+    def test_repo_read_fault_rejects_provider_output_and_same_round_recovers(self):
         from masters_nudge import providers
         self.adapter.core.dispatch = lambda **kwargs: providers.call_codex_result(
             **kwargs, codex_bin_resolver=lambda: "codex")
@@ -433,13 +533,11 @@ class PipelineTests(unittest.TestCase):
                     self.assertEqual(fault["outcome"], "fault")
                     self.assertEqual(fault["delivered"], 0)
                     self.assertEqual(fault["reason"], "mcp_read")
-                    self.assertIn("mcp_read", self.batch(call="blocked")["systemMessage"])
                     self.assertEqual(run.call_count, 1)
                     self.assertEqual(self.adapter.core.journal.unresolved(), [])
                     broken = False
                     self.reply = {"feedback": None}
-                    self.prompt("continue", turn="next")
-                    self.assertIsNone(self.batch(turn="next"))
+                    self.assertIsNone(self.batch(call="recovered"))
                     self.assertEqual(run.call_count, 2)
                     rows = self.adapter.core.journal.recent()
                     self.assertEqual(next(row for row in rows if row["id"] == fault["id"]), fault)

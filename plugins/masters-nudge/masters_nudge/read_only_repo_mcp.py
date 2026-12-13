@@ -25,7 +25,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "path": {"type": "string", "minLength": 1},
          "start_line": {"type": "integer", "minimum": 1},
-         "end_line": {"type": "integer", "minimum": 1}},
+         "end_line": {"type": "integer", "minimum": 1},
+         "retry_of": {"type": "string", "minLength": 1, "description": "Previous missing path corrected by this read."}},
          "required": ["path"], "additionalProperties": False}},
 ]
 
@@ -73,7 +74,7 @@ class RepositoryTools:
             relative = path.relative_to(self.root)
         except ValueError as exc:
             raise ToolFault("mcp_path", "路徑超出工作區") from exc
-        if ".git" in relative.parts:
+        if any(part.lower() == ".git" for part in relative.parts):
             raise ToolFault("mcp_path", "不能讀取 Git 內部資料")
         return path
 
@@ -93,14 +94,18 @@ class RepositoryTools:
 
     def _file(self, value: str, files) -> Path:
         path = self._path(value)
+        if not path.exists():
+            raise ToolFault("missing", "檔案不存在")
         if path.relative_to(self.root).as_posix() not in files:
             raise ToolFault("mcp_path", "檔案不在 Git 工作區範圍")
         if not path.is_file():
-            raise ToolFault("mcp_path", "檔案不存在")
+            raise ToolFault("mcp_path", "不是普通檔案")
         return path
 
     def _read(self, args: dict):
-        if set(args) - {"path", "start_line", "end_line"} or "path" not in args:
+        if "retry_of" in args and (not isinstance(args["retry_of"], str) or not args["retry_of"]):
+            raise ToolFault("mcp_input", "retry_of 必須是先前缺少的路徑")
+        if set(args) - {"path", "start_line", "end_line", "retry_of"} or "path" not in args:
             raise ToolFault("mcp_input", "read_file 參數不合法")
         start = args.get("start_line", 1)
         if type(start) is not int or start < 1:
@@ -118,7 +123,7 @@ class RepositoryTools:
                 if number >= start:
                     yield MaterialLine("current_structure", relative, number, text.rstrip("\r\n"))
 
-    def _search(self, args: dict):
+    def _search(self, args: dict, warnings):
         if set(args) - {"query", "path", "max_results"}:
             raise ToolFault("mcp_input", "search_repo 參數不合法")
         query, count = args.get("query"), args.get("max_results", 30)
@@ -131,8 +136,15 @@ class RepositoryTools:
         allowed = set(files)
         found = 0
         for relative in files:
-            path = self._file(relative, allowed)
-            with path.open(encoding="utf-8", errors="replace") as stream:
+            try:
+                path = self._file(relative, allowed)
+                stream = path.open(encoding="utf-8", errors="replace")
+            except (ToolFault, FileNotFoundError) as exc:
+                if isinstance(exc, ToolFault) and exc.kind != "missing":
+                    raise
+                warnings.add("missing")
+                continue
+            with stream:
                 for line_number, text in enumerate(stream, 1):
                     if query not in text:
                         continue
@@ -150,7 +162,8 @@ class RepositoryTools:
             return self._exhausted()
         remaining = self.budget - sum(len(entry["text"]) for entry in history)
         lines = []
-        fault = ""
+        warnings = set()
+        fault = code = ""
         exhausted = False
         truncated = False
         try:
@@ -160,7 +173,7 @@ class RepositoryTools:
                 exhausted = True
                 text = ""
             else:
-                iterator = self._search(args) if name == "search_repo" else self._read(args)
+                iterator = self._search(args, warnings) if name == "search_repo" else self._read(args)
                 for line in iterator:
                     candidate = json_text({"segments": compact_lines([*lines, line]),
                                            "truncated": False, "exhausted": False})
@@ -174,19 +187,26 @@ class RepositoryTools:
                     text = ""
                     exhausted = True
         except (ToolFault, OSError, UnicodeError, subprocess.SubprocessError) as exc:
+            code = exc.kind if isinstance(exc, ToolFault) else (
+                "missing" if isinstance(exc, FileNotFoundError) else "io")
             fault = str(exc)[:500]
             text = json_text({"error": fault})
             if len(text) > remaining:
                 text = ""
         safe_args = args if len(json_text(args).encode("utf-8", errors="replace")) <= 4096 else None
         record = {"name": name if name in ("search_repo", "read_file") else "invalid", "arguments": safe_args,
+                  "code": code, "incomplete": bool(warnings),
                   "text": text, "fault": fault, "exhausted": exhausted}
         if not self._append(record):
             return self._exhausted()
         response = {"segments": compact_lines(lines), "truncated": truncated,
                     "exhausted": exhausted}
+        if warnings:
+            response["incomplete"] = "Missing entries skipped. Do not infer absence from this search."
         if fault:
             response["error"] = fault
+            if code == "missing":
+                response["hint"] = "When correcting the path, pass the missing path as retry_of."
         return {"content": [{"type": "text", "text": json_text(response)}],
                 "isError": bool(fault)}
 

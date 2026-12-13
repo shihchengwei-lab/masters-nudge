@@ -34,6 +34,51 @@ def capture_file_baseline(session: SessionRef) -> dict:
     return baseline
 
 
+def review_workspace(cwd, operations):
+    """A single review has exactly one repository. Never split the supplied patch."""
+    if not operations:
+        return None, "unknown_patch"
+    directories = {}
+    paths = []
+    for _, name, _ in operations:
+        try:
+            target = Path(cwd) / name
+            path = target.resolve()
+            parent = next((p for p in path.parents if p.is_dir()), None)
+            if target.is_symlink():
+                return None, "restricted"
+        except (PermissionError, RuntimeError):
+            return None, "restricted"
+        if parent is None or any(part.lower() == ".git" for part in path.parts):
+            return None, "restricted"
+        if parent not in directories:
+            directories[parent] = find_git_root(str(parent), optional=True)
+        paths.append(path)
+    roots = set(directories.values())
+    if len(roots) != 1:
+        return None, "mixed"
+    workspace = roots.pop()
+    if workspace is None:
+        return None, "non_git"
+    root = Path(workspace)
+    if not all(p.is_relative_to(root) for p in paths):
+        return None, "restricted"
+    # Include both ends of moves and deleted paths. Do not transmit ignored hunks.
+    try:
+        check = subprocess.run(
+            ["git", "-C", workspace, "check-ignore", "--no-index", "-z", "--stdin"],
+            input=b"".join(p.relative_to(root).as_posix().encode() + b"\0" for p in paths),
+            capture_output=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ToolFault("workspace", "無法核對 Git 忽略範圍") from exc
+    if check.returncode == 0:
+        return None, "ignored"
+    if check.returncode != 1:
+        raise ToolFault("workspace", "無法核對 Git 忽略範圍")
+    return workspace, "local" if Path(cwd).resolve().is_relative_to(root) else "external"
+
+
 def file_origin_material(session: SessionRef, task: dict, events: tuple[ToolCompleted, ...], workspace: str):
     """Attach existence facts only for patch paths; absence of a snapshot stays unknown."""
     baseline = json.loads(task.get("file_baseline", "{}"))
@@ -43,7 +88,7 @@ def file_origin_material(session: SessionRef, task: dict, events: tuple[ToolComp
     files = set(baseline["files"]) if known else set()
     seen = set()
     for event in events:
-        for _, name, _ in patch_operations(event.modification, session.cwd) or ():
+        for _, name, _ in patch_operations(event.modification, session.cwd, allow_external=True) or ():
             path = (Path(session.cwd) / name).resolve()
             if not path.is_relative_to(root):
                 continue
@@ -60,7 +105,7 @@ def file_origin_material(session: SessionRef, task: dict, events: tuple[ToolComp
 
 def changed_file_material(patch: str, cwd: str, workspace: str):
     """Transport complete changed files only when Git permits reading them."""
-    operations = patch_operations(patch, cwd) or ()
+    operations = patch_operations(patch, cwd, allow_external=True) or ()
     root = Path(workspace).resolve()
     for operation, name, _ in operations:
         if operation not in ("Update File", "Move to"):
@@ -101,9 +146,9 @@ def value_lines(source: str, path: str, value: object):
     return material_lines(source, path, json_text(value))
 
 
-def build_packet(session: SessionRef, task: dict, events: tuple[ToolCompleted, ...]) -> MaterialPacket:
+def build_packet(session: SessionRef, task: dict, events: tuple[ToolCompleted, ...], *, workspace=None) -> MaterialPacket:
     lines = []
-    workspace = find_git_root(session.cwd)
+    workspace = workspace or find_git_root(session.cwd)
     if task["goal"] != task["request"]:
         lines.extend(material_lines("task_contract", "task/original", task["goal"]))
     lines.extend(material_lines("task_contract", "task/latest", task["request"]))

@@ -24,6 +24,12 @@ class CodexAdapter:
             return None
         try:
             name = payload.get("hook_event_name")
+            if name == "SessionEnd":
+                session_id = payload.get("session_id")
+                if not isinstance(session_id, str) or not session_id.strip():
+                    raise ToolFault("input", "事件缺少 session_id")
+                self.core.journal.end_session(session_id)
+                return None
             if name not in ("UserPromptSubmit", "PostToolUse", "Interrupt"):
                 return None
             session = session_from_payload(payload)
