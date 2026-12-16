@@ -34,6 +34,24 @@ class RequestStream(io.StringIO):
 
 
 class HostMcpTests(unittest.TestCase):
+    def test_declaration_accepts_only_an_origin_reference_and_hooks_cannot_swap_phases(self):
+        core = Mock()
+        adapter = Mock()
+        def call(name, **args):
+            output = FlushingOutput()
+            request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": name, "arguments": args}}
+            mcp_entry.serve(core, adapter, input_stream=RequestStream(json.dumps(request) + "\n", output),
+                            output_stream=output)
+            return json.loads(output.getvalue())["result"]
+        self.assertTrue(call("declare_task", ticket="a", task="new", goal="replacement")["isError"])
+        core.journal.declare_task.assert_not_called()
+        self.assertIn("Accepted", call("declare_task", ticket="a", task="new")["content"][0]["text"])
+        core.journal.declare_task.assert_called_once_with("a", "new")
+        call("check_patch", hook_event_name="PostToolUse")
+        call("review_patch", hook_event_name="PreToolUse")
+        adapter.process.assert_not_called()
+
     def test_full_queue_and_duplicate_ids_cannot_hide_cancellation(self):
         read_fd, write_fd = os.pipe()
         input_stream = os.fdopen(read_fd, 'r', encoding='utf-8')
@@ -152,7 +170,7 @@ class HostMcpTests(unittest.TestCase):
         mcp_entry.serve(Mock(), Mock(), input_stream=io.StringIO("\n".join(map(json.dumps, messages)) + "\n"), output_stream=output)
         replies = [json.loads(line) for line in output.getvalue().splitlines()]
         self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "masters-nudge")
-        self.assertEqual([tool["name"] for tool in replies[1]["result"]["tools"]], ["review_patch"])
+        self.assertEqual([tool["name"] for tool in replies[1]["result"]["tools"]], ["review_patch", "check_patch", "declare_task"])
 
     def test_review_tool_cannot_dispatch_lifecycle_events(self):
         for event in ("UserPromptSubmit", "Interrupt"):

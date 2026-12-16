@@ -110,8 +110,9 @@ def _probe_mcp(transport, env):
                for row in [json.loads(line)] if isinstance(row, dict)}
     initialized = replies.get(1, {}).get("result", {}).get("serverInfo", {}).get("name")
     tools = replies.get(2, {}).get("result", {}).get("tools", [])
-    if initialized != "masters-nudge" or not any(tool.get("name") == "review_patch" for tool in tools):
-        raise ValueError("MCP initialization or review_patch discovery failed")
+    required = {"declare_task", "check_patch", "review_patch"}
+    if initialized != "masters-nudge" or not required.issubset(tool.get("name") for tool in tools):
+        raise ValueError("MCP initialization or task/patch tool discovery failed")
     return True
 
 

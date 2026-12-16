@@ -36,14 +36,19 @@ class PipelineTests(unittest.TestCase):
             raise self.reply
         return ProviderRun(json.dumps(self.reply, ensure_ascii=False))
 
-    def prompt(self, text="保留畫面行為", turn="turn-1"):
-        return self.adapter.process({"hook_event_name": "UserPromptSubmit", "session_id": "session-1",
+    def prompt(self, text="保留畫面行為", turn="turn-1", *, task="new"):
+        result = self.adapter.process({"hook_event_name": "UserPromptSubmit", "session_id": "session-1",
                                      "turn_id": turn, "cwd": str(self.repo), "prompt": text,
                                      "transcript_path": None})
+
+        self.ticket = result["hookSpecificOutput"]["additionalContext"].split("ticket=")[1].split(".")[0]
+        self.adapter.core.journal.declare_task(self.ticket, task)
 
     def batch(self, tool_input=None, *, tool="apply_patch", turn="turn-1", output="Success", call="call-1"):
         if tool_input is None:
             tool_input = "*** Begin Patch\n*** Update File: job.py\n@@\n+retry_state = job.status\n*** End Patch"
+        if tool == "apply_patch":
+            self.adapter.core.journal.check_patch(self._session(turn), call)
         return self.adapter.process({"hook_event_name": "PostToolUse", "session_id": "session-1",
                                      "turn_id": turn, "cwd": str(self.repo), "transcript_path": None,
                                      "tool_name": tool, "tool_input": tool_input,
@@ -53,6 +58,74 @@ class PipelineTests(unittest.TestCase):
         self.reply = {"feedback": {
             "observed": "tool/call-1/input:4 state := job.status", "why": "sources(job.status) = 2",
             "structure": "UI <- job.status", "required": "保留目前狀態顯示"}}
+
+    def test_wrong_topic_is_not_inherited_and_resume_uses_original_snapshot(self):
+        self.prompt("Sync portfolio")
+        portfolio = self.ticket
+        (self.repo / "job.py").write_text("value = 1")
+        self.prompt("Document ztunnel", turn="docs")
+        self.batch(turn="docs")
+        packet = json.loads(self.calls[-1]["nudge_input"])
+        self.assertNotIn("Sync portfolio", str(packet))
+        self.assertIn("Document ztunnel", str(packet["task_contract"]))
+        self.assertTrue(json.loads(packet["file_origin"][0]["lines"][0])["existed_at_baseline"])
+        self.prompt("Publish it", turn="back", task=portfolio)
+        self.batch(turn="back")
+        packet = json.loads(self.calls[-1]["nudge_input"])
+        self.assertNotIn("ztunnel", str(packet))
+        self.assertIn("Sync portfolio", str(packet["task_contract"]))
+        self.assertIn("Publish it", str(packet["task_contract"]))
+        self.assertFalse(json.loads(packet["file_origin"][0]["lines"][0])["existed_at_baseline"])
+
+    def test_pending_patch_requires_an_exact_live_permit_even_after_steering(self):
+        from masters_nudge.contracts import ToolFault
+        event = dict(session_id="session-1", turn_id="t", cwd=str(self.repo))
+        def submit(text):
+            reply = self.adapter.process(dict(event, hook_event_name="UserPromptSubmit", prompt=text))
+            return reply["hookSpecificOutput"]["additionalContext"].split("ticket=")[1].split(".")[0]
+        def patch(name, call):
+            return self.adapter.process(dict(event, hook_event_name=name, tool_name="apply_patch",
+                tool_use_id=call, tool_response="Success", tool_input={"patch":
+                "*** Begin Patch\n*** Add File: job.py\n+value = 1\n*** End Patch"}))
+        journal = self.adapter.core.journal
+        first = submit("first")
+        denied = patch("PreToolUse", "blocked")["hookSpecificOutput"]
+        self.assertEqual(denied["permissionDecision"], "deny")
+        self.assertIn(first, denied["permissionDecisionReason"])
+        patch("PostToolUse", "blocked")
+        journal.declare_task(first, "new")
+        self.assertIsNone(patch("PreToolUse", "late"))
+        second = submit("second")
+        with self.assertRaises(ToolFault):
+            journal.declare_task(first, "new")
+        journal.declare_task(second, "new")
+        patch("PostToolUse", "late")
+        patch("PreToolUse", "retry")
+        patch("PostToolUse", "other")
+        self.assertEqual(self.calls, [])
+        patch("PostToolUse", "retry")
+        patch("PostToolUse", "retry")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_switch_inside_one_prompt_isolates_feedback_and_invalidates_prior_edits(self):
+        self.prompt("Paimon")
+        first = self.ticket
+        self.prompt("Quota Karma", turn="b")
+        second = self.ticket
+        self.prompt("Clean up and check CI", turn="c", task=first)
+        journal = self.adapter.core.journal
+        self.feedback()
+        result = self.batch(call="before", turn="c")
+        self.assertTrue(journal.authorize_delivery(result["_masters_nudge"]))
+        journal.delivered(result["_masters_nudge"])
+        journal.check_patch(self._session("c"), "late")
+        journal.declare_task(self.ticket, second)
+        self.assertIsNone(journal.begin(self._session("c"), patch_id="late"))
+        self.batch(call="after", turn="c")
+        packet = json.loads(self.calls[-1]["nudge_input"])
+        self.assertEqual(packet["previous_nudges"], [])
+        self.assertIn("Quota Karma", str(packet["task_contract"]))
+        self.assertNotIn("Paimon", str(packet))
 
     def test_only_supported_patch_events_call_provider(self):
         self.assertIsNone(self.prompt())
@@ -362,7 +435,7 @@ class PipelineTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "add", "tests/new.spec.ts"], check=True)
         # A new core/process and a follow-up request must not redefine a new test as existing.
         self.adapter = CodexAdapter(NudgeCore(self.settings, dispatch=self.dispatch))
-        self.prompt("Continue the same task", turn="turn-2")
+        self.prompt("Continue the same task", turn="turn-2", task=self.ticket)
         patch = ("*** Begin Patch\n*** Update File: tests/new.spec.ts\n@@\n-test()\n+fixed_test()\n"
                  "*** Delete File: tests/existing.spec.ts\n"
                  "*** Update File: job.py\n@@\n+value = 1\n*** End Patch")
@@ -381,7 +454,8 @@ class PipelineTests(unittest.TestCase):
     def test_explicit_new_goal_starts_a_new_file_baseline(self):
         self.adapter.core.start_round(self._session("turn-1"), "first", "goal one")
         (self.repo / "later.py").write_text("value = 1", encoding="utf-8")
-        self.adapter.core.start_round(self._session("turn-2"), "second", "goal two")
+        ticket = self.adapter.core.start_round(self._session("turn-2"), "second", "goal two")
+        self.adapter.core.journal.declare_task(ticket, "new")
         self.batch("*** Begin Patch\n*** Update File: later.py\n@@\n+value = 2\n*** End Patch",
                    turn="turn-2")
         origins = json.loads(self.calls[-1]["nudge_input"])["file_origin"]

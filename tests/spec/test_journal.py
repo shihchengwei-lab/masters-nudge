@@ -15,6 +15,114 @@ class JournalTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.session = SessionRef("s", "host-turn", str(self.root))
 
+    def test_origin_is_scoped_and_history_is_bounded_and_expires(self):
+        journal = Journal(self.root)
+        other = SessionRef("other", "t", str(self.root))
+        foreign = journal.start_round(other, "private")
+        journal.start_round(other, "later")
+        first = journal.start_round(self.session, "planning")
+        ticket = journal.start_round(self.session, "continue")
+        self.assertNotIn("private", journal.instructions(ticket))
+        with self.assertRaises(ToolFault):
+            journal.declare_task(ticket, foreign)
+        journal.declare_task(ticket, first)
+        for i in range(18):
+            ticket = journal.start_round(self.session, f"new {i}")
+        with self.assertRaises(ToolFault):
+            journal.declare_task(ticket, first)
+        with journal.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM task_origins WHERE session=?",
+                                       (self.session.session_id,)).fetchone()[0], 16)
+            db.execute("UPDATE work_rounds SET expires=0")
+        with self.assertRaises(ToolFault):
+            journal.declare_task(ticket, "new")
+        with Journal(self.root).connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM task_origins").fetchone()[0], 0)
+
+    def test_switch_back_preserves_the_new_work_from_a_mixed_prompt(self):
+        journal = Journal(self.root)
+        initial = journal.start_round(self.session, "first")
+        mixed = journal.start_round(self.session, "start second, finish first")
+        journal.declare_task(mixed, "new")
+        journal.declare_task(mixed, initial)
+        with self.assertRaises(ToolFault):
+            journal.declare_task(mixed, mixed)
+        later = journal.start_round(self.session, "continue second")
+        journal.declare_task(later, mixed)
+        journal.check_patch(self.session, "edit")
+        attempt, task = journal.begin(self.session, patch_id="edit")
+        self.assertEqual(task["goal"], "start second, finish first")
+        journal.finish(self.session, attempt, task, "silence")
+
+    @mock.patch("masters_nudge.storage.time.time", return_value=100)
+    @mock.patch("masters_nudge.storage.capture_file_baseline", return_value={})
+    def test_last_selected_origin_survives_the_seventeenth_entry_even_on_tied_clocks(self, capture, clock):
+        journal = Journal(self.root)
+        a = journal.start_round(self.session, "A")
+        b = journal.start_round(self.session, "B")
+        journal.declare_task(b, "new")
+        journal.declare_task(b, a)
+        current = journal.start_round(self.session, "C")
+        options = journal.instructions(current)
+        self.assertLess(options.index(a), options.index(b))
+        for i in range(15):
+            current = journal.start_round(self.session, str(i))
+        self.assertIn(a, journal.instructions(current))
+        self.assertNotIn(b, journal.instructions(current))
+        journal.declare_task(current, a)
+
+    def test_later_prompt_owns_capture_even_if_earlier_git_read_finishes_last(self):
+        journal = Journal(self.root)
+        for existing in (False, True):
+            session = SessionRef(str(existing), "same-turn", str(self.root))
+            if existing:
+                journal.start_round(session, "prior")
+            def overlap(_):
+                with mock.patch("masters_nudge.storage.capture_file_baseline", return_value={}):
+                    journal.start_round(session, "later")
+                return {}
+            with mock.patch("masters_nudge.storage.capture_file_baseline", side_effect=overlap):
+                with self.assertRaisesRegex(ToolFault, "superseded"):
+                    journal.start_round(session, "earlier")
+            with journal.connect() as db:
+                self.assertEqual(journal._current(db, session)["request"], "later")
+
+    def test_failed_prompt_cannot_reuse_bound_task_or_permit_in_same_turn(self):
+        journal = Journal(self.root)
+        for request in ["x" * 65537, "over capacity", None]:
+            ticket = journal.start_round(self.session, "portfolio")
+            journal.declare_task(ticket, "new")
+            journal.check_patch(self.session, "earlier")
+            with mock.patch("masters_nudge.storage.RESERVE_BYTES", JOURNAL_MAX_BYTES):
+                with self.assertRaises(ToolFault):
+                    journal.start_round(self.session, request)
+            self.assertFalse(journal.is_current_round(self.session, ticket))
+            with self.assertRaises(ToolFault):
+                journal.declare_task(ticket, "new")
+            journal.check_patch(self.session, "later")
+            with journal.connect() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM patch_permits").fetchone()[0], 0)
+            for call in ("earlier", "later"):
+                with self.assertRaisesRegex(ToolFault, "superseded"):
+                    journal.begin(self.session, patch_id=call)
+
+    def test_refused_switch_keeps_prior_binding_and_permit_without_copying_snapshot(self):
+        journal = Journal(self.root)
+        first = journal.start_round(self.session, "portfolio")
+        ticket = journal.start_round(self.session, "ztunnel")
+        journal.declare_task(ticket, "new")
+        journal.check_patch(self.session, "accepted")
+        with mock.patch("masters_nudge.storage.RESERVE_BYTES", JOURNAL_MAX_BYTES):
+            with self.assertRaisesRegex(ToolFault, "capacity"):
+                journal.declare_task(ticket, first)
+            journal.check_patch(self.session, "refused")
+        with journal.connect() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM task_origins WHERE origin=?", (ticket,)).fetchone())
+        self.assertIsNone(journal.begin(self.session, patch_id="refused"))
+        attempt, task = journal.begin(self.session, patch_id="accepted")
+        self.assertEqual((task["assignment"], task["goal"]), ("new", "ztunnel"))
+        journal.finish(self.session, attempt, task, "silence")
+
     def test_existing_v1_rows_survive_additive_upgrade(self):
         from masters_nudge.storage import SCHEMA
         from contextlib import closing
@@ -29,8 +137,42 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(journal.recent(), old)
         attempt, task = journal.begin(self.session)
         self.assertEqual(task["read_failures"], 0)
+        self.assertEqual((task["assignment"], task["goal"], task["file_baseline"]), (None, "q", "{}"))
         journal.finish(self.session, attempt, task, "insufficient", reason="insufficient")
         self.assertEqual(Journal(self.root).recent()[-1], old[0])
+
+    def test_v070_upgrade_does_not_duplicate_long_requests_before_recovery(self):
+        from contextlib import closing
+        from masters_nudge.storage import SCHEMA
+        path = self.root / "feedback.sqlite3"
+        request = "q" * (60 * 1024)
+        count = 1800
+        with closing(sqlite3.connect(path)) as db, db:
+            for statement in SCHEMA:
+                db.execute(statement)
+            db.execute("ALTER TABLE work_rounds ADD COLUMN read_failures INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE work_rounds ADD COLUMN ended INTEGER NOT NULL DEFAULT 0")
+            db.execute("ALTER TABLE recent_reviews ADD COLUMN diagnostics TEXT")
+            db.execute("PRAGMA user_version=1")
+            db.executemany(
+                """INSERT INTO work_rounds VALUES(?,'t',?,'old',?,'{"files":[]}',9999999999,NULL,0,0,0,0)""",
+                ((str(i), f"origin{i}", request) for i in range(count)),
+            )
+        self.assertLess(path.stat().st_size, JOURNAL_MAX_BYTES)
+        self.assertGreater(count * len(request) * 2, JOURNAL_MAX_BYTES)
+        Journal(self.root)
+        journal = Journal(self.root)
+        session = SessionRef("0", "t", str(self.root))
+        ticket = journal.start_round(session, "continue")
+        journal.declare_task(ticket, "origin0")
+        journal.check_patch(session, "p")
+        attempt, task = journal.begin(session, patch_id="p")
+        self.assertEqual((task["goal"], task["file_baseline"]), (request, "{}"))
+        journal.finish(session, attempt, task, "silence")
+        with journal.connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM work_rounds").fetchone()[0], count)
+            self.assertEqual(db.execute("PRAGMA quick_check").fetchone()[0], "ok")
+        self.assertLessEqual(path.stat().st_size, JOURNAL_MAX_BYTES)
 
     def test_summary_failure_does_not_undo_the_result_or_its_quota(self):
         journal = Journal(self.root)
@@ -106,7 +248,7 @@ class JournalTests(unittest.TestCase):
         journal.start_round(resumed, "next")
         with journal.connect() as db:
             row = journal._current(db, resumed)
-            self.assertEqual((row["goal"], row["ended"]), ("task", 0))
+            self.assertEqual((journal._goal(row), row["ended"]), ("next", 0))
 
     def test_storage_pressure_reclaims_closed_only_and_refusal_is_atomic(self):
         from masters_nudge.storage import capacity
@@ -119,10 +261,16 @@ class JournalTests(unittest.TestCase):
             for target in (other, self.session):
                 with self.assertRaisesRegex(ToolFault, "儲存"):
                     journal.start_round(target, "new")
+                if target == other:
+                    self.assertFalse(journal.cancelled(a))
         self.assertEqual(capacity(self.root)["recent_rejections"], {"storage_capacity": 2})
-        self.assertFalse(journal.cancelled(a))
-        self.assertTrue(journal.finish(self.session, a, task, "silence"))
-        with mock.patch("masters_nudge.storage._used_bytes", side_effect=[JOURNAL_MAX_BYTES, 1]):
+        # Rejecting a different session preserves this review. A new prompt in this
+        # session supersedes it even when storage cannot admit the replacement.
+        self.assertTrue(journal.cancelled(a))
+        self.assertFalse(journal.finish(self.session, a, task, "silence"))
+        with journal.connect() as db:
+            self.assertEqual(journal._current(db, self.session)["request"], "first")
+        with mock.patch("masters_nudge.storage._used_bytes", side_effect=[JOURNAL_MAX_BYTES, 1, 1]):
             journal.start_round(other, "new")
         self.assertEqual(capacity(self.root)["sessions"], 1)
         self.assertIsNotNone(journal.begin(other))

@@ -60,6 +60,27 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "mcp_tool",
+            "server": "masters_nudge",
+            "tool": "check_patch",
+            "input": {
+              "hook_event_name": "PreToolUse",
+              "session_id": "${session_id}",
+              "turn_id": "${turn_id}",
+              "cwd": "${cwd}",
+              "tool_name": "${tool_name}",
+              "tool_use_id": "${tool_use_id}"
+            },
+            "timeout": 15
+          }
+        ]
+      }
     ]
   }
 }

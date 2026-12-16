@@ -87,7 +87,7 @@ class SettingsPackageTests(unittest.TestCase):
                                      "--host", "codex_cli"], cwd=raw, env=env,
                                     input=json.dumps(event), capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "")
+            self.assertIn("declare_task", json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
 
     def test_doctor_does_not_label_inventory_timeout_as_disabled(self):
         from masters_nudge.management import doctor
@@ -101,7 +101,7 @@ class SettingsPackageTests(unittest.TestCase):
         from masters_nudge.management import _probe_mcp
         replies = '\n'.join(json.dumps(row) for row in [
             {"id": 1, "result": {"serverInfo": {"name": "masters-nudge"}}},
-            {"id": 2, "result": {"tools": [{"name": "review_patch"}]}},
+            {"id": 2, "result": {"tools": [{"name": name} for name in ("review_patch", "declare_task", "check_patch")]}},
         ])
         transport = {"type": "stdio", "command": "python", "env_vars": ["CUSTOM"],
                      "env": {"CUSTOM": "override"}}
@@ -195,7 +195,7 @@ class SettingsPackageTests(unittest.TestCase):
             self.assertTrue(RuntimeSettings.from_env(environ=env).configuration_error)
 
     def test_cli_changes_effort_without_replacing_the_model(self):
-        with tempfile.TemporaryDirectory() as raw, patch.dict(os.environ, {"MASTERS_NUDGE_DATA_DIR": raw}):
+        with tempfile.TemporaryDirectory() as raw, patch.object(os, "environ", {**os.environ, "MASTERS_NUDGE_DATA_DIR": raw}):
             for options in (["--model", "chosen"], ["--reasoning-effort", "xhigh"]):
                 with patch.object(sys, "argv", ["nudge", "provider", "set", "openai", *options]), redirect_stdout(io.StringIO()):
                     self.assertEqual(masters_nudge_cli.main(), 0)
@@ -218,7 +218,9 @@ class SettingsPackageTests(unittest.TestCase):
         manifest = json.loads((ROOT / "plugins/masters-nudge/.codex-plugin/plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["mcpServers"], "./.mcp.json")
         hooks = json.loads((ROOT / "plugins/masters-nudge/hooks/hooks.json").read_text(encoding="utf-8"))["hooks"]
-        self.assertEqual(set(hooks), {"UserPromptSubmit", "PostToolUse", "Interrupt", "SessionEnd"})
+        self.assertEqual(set(hooks), {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Interrupt", "SessionEnd"})
+        pre = hooks["PreToolUse"][0]["hooks"][0]
+        self.assertEqual((pre["type"], pre["tool"]), ("mcp_tool", "check_patch"))
         hook = hooks["PostToolUse"][0]["hooks"][0]
         self.assertEqual(hook["type"], "mcp_tool")
         self.assertEqual((hook["server"], hook["tool"]), ("masters_nudge", "review_patch"))
@@ -248,7 +250,7 @@ class SettingsPackageTests(unittest.TestCase):
             command = [sys.executable, str(package / "hook_entry.py")]
             result = subprocess.run(command, input=json.dumps(event), capture_output=True, text=True, env=env, cwd=root, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "")
+            self.assertIn("declare_task", json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
             bad = dict(event, hook_event_name="PostToolUse", tool_name="apply_patch")
             for strict in ("0", "1"):
                 result = subprocess.run(command, input=json.dumps(bad), capture_output=True, text=True,

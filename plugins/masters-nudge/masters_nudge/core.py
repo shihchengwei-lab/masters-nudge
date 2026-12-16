@@ -44,7 +44,7 @@ class NudgeCore:
         self.journal = Journal(settings.paths.data_dir, model=settings.model)
 
     def start_round(self, session: SessionRef, request: str, goal: str = ""):
-        self.journal.start_round(session, request, goal)
+        return self.journal.start_round(session, request, goal)
 
     def process_event(self, session: SessionRef, event: ToolCompleted, *, cancel_event=None):
         events = (event,)
@@ -67,7 +67,8 @@ class NudgeCore:
             if isinstance(name, str) and name.strip() and event.modification and event.modification.startswith("path: "):
                 operations = (("Update File", name, False),)
         test_only = bool(operations) and all(is_test for _, _, is_test in operations)
-        reserved = self.journal.begin(session, skip_provider=test_only, cancel_event=cancel_event)
+        reserved = self.journal.begin(session, skip_provider=test_only, cancel_event=cancel_event,
+                                      patch_id=event.tool_use_id)
         if reserved is None:
             return None
         attempt, task = reserved
@@ -84,7 +85,7 @@ class NudgeCore:
                 details["prepare_ms"] = round((time.monotonic() - started) * 1000)
                 self.journal.finish(session, attempt, task, "skipped", reason=route)
                 return None
-            scope = hashlib.sha256(os.path.normcase(workspace).encode()).hexdigest()
+            scope = hashlib.sha256((task["assignment"] + "\0" + os.path.normcase(workspace)).encode()).hexdigest()
             task["scope"] = scope
             task["previous_nudges"] = [
                 prior for prior in task["previous_nudges"] if prior.pop("_scope", None) == scope

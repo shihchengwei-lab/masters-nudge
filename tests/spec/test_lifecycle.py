@@ -35,10 +35,13 @@ class JournalLifecycleTests(unittest.TestCase):
                 paths = RuntimePaths(ROOT, data, data)
                 dispatch = mock.Mock(return_value=ProviderRun('{"feedback":null}'))
                 core = NudgeCore(RuntimeSettings('openai', 'model', paths), dispatch=dispatch)
-                core.start_round(self.session, 'keep behavior')
+                ticket = core.start_round(self.session, 'keep behavior')
+                core.journal.declare_task(ticket, 'new')
+                core.journal.check_patch(self.session, 'p')
                 event = ToolCompleted('p', 'apply_patch',
                     '*** Begin Patch\n*** Add File: job.py\n+value = 1\n*** End Patch', 'Success')
                 core.process_event(self.session, event)
+                core.journal.check_patch(self.session, "p")
                 dispatch.side_effect = interruption
                 with self.assertRaises(type(interruption)):
                     core.process_event(self.session, event)
@@ -52,7 +55,9 @@ class JournalLifecycleTests(unittest.TestCase):
                     core.process_event(self.session, event)
                 self.assertEqual(dispatch.call_count, 2)
                 dispatch.side_effect = None
-                core.start_round(self.session, 'continue')
+                ticket = core.start_round(self.session, 'continue')
+                core.journal.declare_task(ticket, 'new')
+                core.journal.check_patch(self.session, 'p')
                 core.process_event(self.session, event)
                 self.assertEqual(dispatch.call_count, 3)
                 self.assertEqual(len(Journal(data).recent()), 3)
@@ -373,7 +378,9 @@ class WindowsLifecycleTests(unittest.TestCase):
                 data.mkdir()
                 self.record = data / 'pids.json'
                 journal = Journal(data)
-                journal.start_round(SessionRef('s', 't', str(data)), 'task')
+                session = SessionRef('s', 't', str(data))
+                journal.declare_task(journal.start_round(session, 'task'), 'new')
+                journal.check_patch(session, 'p')
                 subprocess.run(['git', 'init', '-q', str(data)], check=True)
                 script = (
                     'import os,sys,pathlib; import mcp_entry; '

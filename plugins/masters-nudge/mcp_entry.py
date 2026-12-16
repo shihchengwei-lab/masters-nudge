@@ -36,6 +36,30 @@ TOOLS = [{
         ],
         "additionalProperties": False,
     },
+}, {
+    "name": "check_patch",
+    "description": "Codex PreToolUse hook only. Do not invoke directly.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "hook_event_name": {"const": "PreToolUse"}, "tool_name": {"const": "apply_patch"},
+            **{key: {"type": "string", "minLength": 1}
+               for key in ("session_id", "turn_id", "cwd", "tool_use_id")},
+        },
+        "required": ["hook_event_name", "session_id", "turn_id", "cwd", "tool_name", "tool_use_id"],
+        "additionalProperties": False,
+    },
+}, {
+    "name": "declare_task",
+    "description": "Bind the pending edit to a user task using the ticket from the patch hook. "
+                   "For a different task in the same prompt, call again before its first edit.",
+    "inputSchema": {
+        "type": "object", "additionalProperties": False, "required": ["ticket", "task"],
+        "properties": {
+            "ticket": {"type": "string", "description": "Current prompt ticket from Masters’ Nudge."},
+            "task": {"type": "string", "description": "new or an exact origin ID from this prompt."},
+        },
+    },
 }]
 MAX_PENDING_REQUESTS = 64
 MAX_REQUEST_CHARS = 1024 * 1024
@@ -129,11 +153,23 @@ def serve(core: NudgeCore, adapter: CodexAdapter, *, input_stream=sys.stdin, out
             }
         elif method == "tools/list":
             result = {"tools": TOOLS}
-        elif method == "tools/call" and params.get("name") == "review_patch":
+        elif method == "tools/call" and params.get("name") == "declare_task":
+            try:
+                args = params.get("arguments")
+                if not isinstance(args, dict) or set(args) != {"ticket", "task"}:
+                    raise ToolFault("input", "Only ticket and task are accepted.")
+                core.journal.declare_task(args["ticket"], args["task"])
+                result = {"content": [{"type": "text", "text": "Accepted. Retry the pending patch."}]}
+            except Exception as exc:
+                core.log_error(str(exc))
+                message = str(exc) if isinstance(exc, ToolFault) else "Task declaration failed."
+                result = {"isError": True, "content": [{"type": "text", "text": message}]}
+        elif method == "tools/call" and params.get("name") in ("review_patch", "check_patch"):
             try:
                 arguments = params.get("arguments")
-                if not isinstance(arguments, dict) or arguments.get("hook_event_name") != "PostToolUse":
-                    raise ToolFault("input", "review_patch 只接受 PostToolUse 事件")
+                expected = "PostToolUse" if params["name"] == "review_patch" else "PreToolUse"
+                if not isinstance(arguments, dict) or arguments.get("hook_event_name") != expected:
+                    raise ToolFault("input", f"{params['name']} only accepts {expected}")
                 result, attempt = _reply(adapter.process(dict(arguments), cancel_event=cancel_event))
                 if attempt and not cancel_event.is_set() and not core.journal.authorize_delivery(attempt):
                     result, attempt = _reply(None)

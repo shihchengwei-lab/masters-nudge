@@ -46,13 +46,16 @@ def main():
         core.dispatch = checked_dispatch
         adapter = CodexAdapter(core)
         common = {"session_id": "probe", "turn_id": "turn-1", "cwd": str(repo), "transcript_path": None}
-        adapter.process(dict(common, hook_event_name="UserPromptSubmit",
+        prompt = adapter.process(dict(common, hook_event_name="UserPromptSubmit",
                              prompt="新增畫面完成狀態顯示，工作完成後應顯示 done。保留 finish 與 label 的呼叫介面。"))
         result = None
         fault = None
         try:
             change = ('*** Begin Patch\n*** Add File: view.py\n+from job import label\n+\n+def view(job):\n+    return label(job)\n*** End Patch'
                       if args.indirect else '*** Begin Patch\n*** Update File: job.py\n@@\n-def label(job):\n-    return job["status"]\n+def label(job):\n+    return "done" if job["is_done"] else job["status"]\n*** End Patch')
+            ticket = prompt["hookSpecificOutput"]["additionalContext"].split("ticket=")[1].split(".")[0]
+            core.journal.declare_task(ticket, "new")
+            adapter.process(dict(common, hook_event_name="PreToolUse", tool_use_id="edit-1", tool_name="apply_patch"))
             result = adapter.process(dict(common, hook_event_name="PostToolUse",
                 tool_use_id="edit-1", tool_name="apply_patch", tool_input=change,
                 tool_response="Success. Added view.py" if args.indirect else "Success. Updated job.py"))

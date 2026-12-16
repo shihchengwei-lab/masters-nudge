@@ -5,7 +5,7 @@
       "args": ["launch.py", "mcp"],
       "cwd": "./",
       "enabled": true,
-      "enabled_tools": ["review_patch"],
+      "enabled_tools": ["review_patch", "check_patch", "declare_task"],
       "omit_tools_from": ["code_mode", "deferred"],
       "default_tools_approval_mode": "approve",
       "startup_timeout_sec": 30,

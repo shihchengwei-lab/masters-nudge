@@ -30,7 +30,7 @@ class CodexAdapter:
                     raise ToolFault("input", "事件缺少 session_id")
                 self.core.journal.end_session(session_id)
                 return None
-            if name not in ("UserPromptSubmit", "PostToolUse", "Interrupt"):
+            if name not in ("UserPromptSubmit", "PreToolUse", "PostToolUse", "Interrupt"):
                 return None
             session = session_from_payload(payload)
             if name == "Interrupt":
@@ -38,19 +38,26 @@ class CodexAdapter:
                 return None
             if name == "UserPromptSubmit":
                 prompt = payload.get("prompt")
-                if not isinstance(prompt, str):
-                    raise ToolFault("input", "使用者事件缺少 prompt")
                 goal = payload.get("goal") or {}
-                self.core.start_round(session, prompt, goal.get("objective", "") if isinstance(goal, dict) else "")
+                ticket = self.core.start_round(session, prompt, goal.get("objective", "") if isinstance(goal, dict) else "")
+                context = self.core.journal.instructions(ticket)
+                if context:
+                    return {"hookSpecificOutput": {"hookEventName": name, "additionalContext": context}}
                 return None
             tool_name = payload.get("tool_name")
             if tool_name != "apply_patch":
                 return None
-            if not {"tool_use_id", "tool_input", "tool_response"} <= payload.keys():
-                raise ToolFault("input", "修改事件資料不完整")
-            tool_use_id = payload["tool_use_id"]
+            tool_use_id = payload.get("tool_use_id")
             if not isinstance(tool_use_id, str) or not tool_use_id:
                 raise ToolFault("input", "工具編號不合法")
+            if name == "PreToolUse":
+                reason = self.core.journal.check_patch(session, tool_use_id)
+                if reason:
+                    return {"hookSpecificOutput": {"hookEventName": name, "permissionDecision": "deny",
+                                                   "permissionDecisionReason": reason}}
+                return None
+            if not {"tool_input", "tool_response"} <= payload.keys():
+                raise ToolFault("input", "修改事件資料不完整")
             event = ToolCompleted(tool_use_id, tool_name, payload["tool_input"], payload["tool_response"])
             result = self.core.process_event(session, event, **({"cancel_event": cancel_event} if cancel_event is not None else {}))
             if result is None:

@@ -14,7 +14,7 @@ See the [recorded adoption case](https://github.com/shihchengwei-lab/masters-nud
 
 Supported installed platform: **Windows 11 x64**. Linux and macOS installed workflows are not qualified.
 
-- Codex desktop or CLI with `UserPromptSubmit`, synchronous MCP `PostToolUse`, `Interrupt`, and `turn_id` support. Review and trust all installed hook definitions before use.
+- Codex desktop or CLI with `UserPromptSubmit`, synchronous MCP `PreToolUse` and `PostToolUse`, `Interrupt`, and `turn_id` support. Review and trust all installed hook definitions before use.
 - The `python` command in Codex's launch environment must resolve to Python 3.10 or newer. The runtime uses only the Python standard library; installation does not download Python packages or modify PATH.
 - Git, a Git workspace for the coding task, a coding chat permitted to edit that workspace, and an executable, signed-in Codex CLI.
 - On Windows, an enabled, supported [Windows sandbox implementation](https://learn.chatgpt.com/docs/windows/windows-sandbox) for the coding chat.
@@ -50,6 +50,12 @@ The Provider may read non-ignored files within the Git workspace. Task text, edi
 
 By default, settings live at `~/.masters-nudge/config.json` and records at `~/.masters-nudge/data/feedback.sqlite3`, under the user's Windows profile or home directory. `MASTERS_NUDGE_DATA_DIR` overrides this location; keep a test location separate from normal use. Disabling or uninstalling the plugin does not erase those user-owned records. Removing records is a separate explicit action.
 
+## Switching tasks
+
+Before the first `apply_patch` after each user message, Codex selects a new task or a specific earlier request. If it skips that step, the pre-edit hook asks it to declare the task and retry. Only a matching pre-edit and post-edit pair can start a review. A missing hook can leave an edit unreviewed. If a prompt never reaches the journal and Codex reuses the turn ID, the plugin cannot detect the change of task.
+
+Codex can see previews of up to 16 recent task origins in this chat (100 characters each). Selecting an earlier origin restores its goal and file baseline. The Actor can choose the wrong origin. Previous approvals never carry over.
+
 ## Limits and safe failure
 
 Only explicit `apply_patch` edits are observed; shell commands that write files opaquely are not covered. Recognized test-only edits skip the Provider. A turn stops reviewing after three suggestions or two silences, whichever comes first.
@@ -58,7 +64,7 @@ Missing identity/context, non-Git workspaces, unsupported settings, malformed ou
 
 Cancellation, a new user round, expiry and review faults close unfinished reviews through the same journal lifecycle. Windows Provider processes belong to a Job Object at creation, so terminating their caller also reclaims descendants. Queue and execution deadlines survive restart; startup and subsequent work finalize expired reviews without replaying the Provider. Late results cannot overwrite terminal records or enter a new round.
 
-The MCP accepts at most 64 unfinished requests per process and 1 Mi characters per message. The shared SQLite store holds up to 64 sessions. When all slots are occupied, a new session can reclaim a closed round with no unfinished review. Open rounds are kept until they expire or the user submits a new prompt in the same session. The store keeps up to 128 recent summaries. Summaries can expire without interrupting review. Upgrading from the legacy journal format replaces the old tables on first write. Stop Codex before that upgrade and back up the database if you need its old history. Submit a new prompt after upgrading.
+The MCP accepts at most 64 unfinished requests per process and 1 Mi characters per message. The shared SQLite store limits unfinished reviews to 64 and the database to 128 MiB. Under storage pressure, new work can reclaim a closed round with no unfinished review. Open rounds are kept until they expire or the user submits a new prompt in the same session. The store keeps up to 128 recent summaries. Summaries can expire without interrupting review. Upgrading from the legacy journal format replaces the old tables on first write. Stop Codex before that upgrade and back up the database if you need its old history. Submit a new prompt after upgrading.
 
 Codex hook lifecycle reporting is tracked separately in the [host issue](https://github.com/openai/codex/issues/46765). Disable Masters’ Nudge in the plugin browser to stop future reviews.
 

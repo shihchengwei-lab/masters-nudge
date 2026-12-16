@@ -44,6 +44,12 @@ The Provider uses five taste criteria to find that direction, with no fixed prio
 
 Suggestions name checkable alternative relations so the Actor can judge and implement them. See the [behavior specification](SPEC.zh-TW.md) for the two selection steps, four-field format, and character limits.
 
+## Switching tasks
+
+Before the first `apply_patch` after each user message, Codex selects a new task or a specific earlier request. If it skips that step, the pre-edit hook asks it to declare the task and retry. Only a matching pre-edit and post-edit pair can start a review. A missing hook can leave an edit unreviewed. If a prompt never reaches the journal and Codex reuses the turn ID, the plugin cannot detect the change of task.
+
+Codex can see previews of up to 16 recent task origins in this chat (100 characters each). Selecting an earlier origin restores its goal and file baseline. The Actor can choose the wrong origin. Previous approvals never carry over.
+
 ## Limitations
 
 - The Actor evaluates feedback, implements changes and verifies complete delivery.
